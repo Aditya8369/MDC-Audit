@@ -13,6 +13,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from itertools import combinations
 from numbers import Real
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -56,6 +57,30 @@ SPONTANEOUS_SPEECH_FIELD_MAP = {
 
 
 @dataclass
+class SpeakerLeakagePair:
+    """Overlap details between two dataset splits."""
+
+    split_a: str
+    split_b: str
+    overlapping_speakers: list[str]
+    affected_clips: dict[str, int]
+    total_affected_clips: int
+
+
+@dataclass
+class SpeakerLeakageResult:
+    """Summary of speaker (client_id) overlap across dataset splits."""
+
+    mode: str
+    splits_checked: list[str]
+    overlapping_speakers: list[str]
+    affected_clips_by_split: dict[str, int]
+    total_affected_clips: int
+    pair_overlaps: list[SpeakerLeakagePair] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
 class MetadataAuditResult:
     """Summary of demographic, text, and completeness checks on dataset metadata."""
 
@@ -67,6 +92,7 @@ class MetadataAuditResult:
     accent_distribution: dict[str, int]
     avg_sentence_words: float | None
     warnings: list[str] = field(default_factory=list)
+    speaker_leakage: SpeakerLeakageResult | None = None
 
 
 @dataclass
@@ -347,6 +373,176 @@ def analyze_unicode_scripts(sentences: list[str | None]) -> dict[str, Any]:
     }
 
 
+def _coerce_speaker_table(source: pd.DataFrame | str | Path) -> pd.DataFrame:
+    """Load a metadata table from path or adapt an existing DataFrame."""
+    if isinstance(source, (str, Path)):
+        return load_metadata_tsv(source)
+    return adapt_metadata(source)
+
+
+def _normalized_non_empty_series(df: pd.DataFrame, column: str) -> pd.Series | None:
+    """Return stripped non-empty string values for a column, or None if missing."""
+    series = _column_series(df, column)
+    if series is None:
+        return None
+    cleaned = series.dropna().astype(str).str.strip()
+    return cleaned[cleaned != ""]
+
+
+def check_speaker_leakage(
+    primary: pd.DataFrame | str | Path,
+    secondary: pd.DataFrame | str | Path | None = None,
+    *,
+    split_column: str = "split",
+    speaker_column: str = "client_id",
+    primary_name: str = "primary",
+    secondary_name: str = "secondary",
+) -> SpeakerLeakageResult:
+    """Detect overlapping ``client_id`` speakers across splits or two metadata TSVs.
+
+    When ``secondary`` is provided, compares ``primary`` and ``secondary`` directly.
+    Otherwise, groups ``primary`` by ``split_column`` (e.g. train/dev/test) and
+    checks every pair of splits for shared ``speaker_column`` values.
+    """
+    primary_df = _coerce_speaker_table(primary)
+
+    if secondary is not None:
+        secondary_df = _coerce_speaker_table(secondary)
+        speakers_a = _normalized_non_empty_series(primary_df, speaker_column)
+        speakers_b = _normalized_non_empty_series(secondary_df, speaker_column)
+        if speakers_a is None or speakers_b is None:
+            return SpeakerLeakageResult(
+                mode="two_tables",
+                splits_checked=[primary_name, secondary_name],
+                overlapping_speakers=[],
+                affected_clips_by_split={primary_name: 0, secondary_name: 0},
+                total_affected_clips=0,
+            )
+
+        overlap = sorted(set(speakers_a) & set(speakers_b))
+        overlap_set = set(overlap)
+        count_a = int(speakers_a.isin(overlap_set).sum())
+        count_b = int(speakers_b.isin(overlap_set).sum())
+        total_affected = count_a + count_b
+
+        pair_overlaps: list[SpeakerLeakagePair] = []
+        warnings: list[str] = []
+        if overlap:
+            pair_overlaps.append(
+                SpeakerLeakagePair(
+                    split_a=primary_name,
+                    split_b=secondary_name,
+                    overlapping_speakers=overlap,
+                    affected_clips={primary_name: count_a, secondary_name: count_b},
+                    total_affected_clips=total_affected,
+                )
+            )
+            warnings.append(
+                f"Speaker leakage: {len(overlap)} overlapping {speaker_column}(s) "
+                f"between '{primary_name}' and '{secondary_name}' affecting "
+                f"{total_affected} clip(s) ({primary_name}: {count_a}, "
+                f"{secondary_name}: {count_b})."
+            )
+
+        return SpeakerLeakageResult(
+            mode="two_tables",
+            splits_checked=[primary_name, secondary_name],
+            overlapping_speakers=overlap,
+            affected_clips_by_split={primary_name: count_a, secondary_name: count_b},
+            total_affected_clips=total_affected,
+            pair_overlaps=pair_overlaps,
+            warnings=warnings,
+        )
+
+    split_series = _normalized_non_empty_series(primary_df, split_column)
+    speaker_series = _normalized_non_empty_series(primary_df, speaker_column)
+    if split_series is None or speaker_series is None:
+        return SpeakerLeakageResult(
+            mode="split_column",
+            splits_checked=[],
+            overlapping_speakers=[],
+            affected_clips_by_split={},
+            total_affected_clips=0,
+        )
+
+    valid_idx = split_series.index.intersection(speaker_series.index)
+    if valid_idx.empty:
+        return SpeakerLeakageResult(
+            mode="split_column",
+            splits_checked=[],
+            overlapping_speakers=[],
+            affected_clips_by_split={},
+            total_affected_clips=0,
+        )
+
+    scoped = pd.DataFrame(
+        {
+            "split": split_series.loc[valid_idx],
+            "speaker": speaker_series.loc[valid_idx],
+        }
+    )
+    splits = list(dict.fromkeys(scoped["split"].tolist()))
+    if len(splits) < 2:
+        return SpeakerLeakageResult(
+            mode="split_column",
+            splits_checked=splits,
+            overlapping_speakers=[],
+            affected_clips_by_split={s: 0 for s in splits},
+            total_affected_clips=0,
+        )
+
+    speakers_by_split: dict[str, pd.Series] = {
+        split_name: scoped.loc[scoped["split"] == split_name, "speaker"]
+        for split_name in splits
+    }
+
+    pair_overlaps = []
+    warnings = []
+    all_overlapping: set[str] = set()
+
+    for split_a, split_b in combinations(splits, 2):
+        series_a = speakers_by_split[split_a]
+        series_b = speakers_by_split[split_b]
+        overlap = sorted(set(series_a) & set(series_b))
+        if not overlap:
+            continue
+        overlap_set = set(overlap)
+        all_overlapping.update(overlap_set)
+        count_a = int(series_a.isin(overlap_set).sum())
+        count_b = int(series_b.isin(overlap_set).sum())
+        pair_total = count_a + count_b
+        pair_overlaps.append(
+            SpeakerLeakagePair(
+                split_a=split_a,
+                split_b=split_b,
+                overlapping_speakers=overlap,
+                affected_clips={split_a: count_a, split_b: count_b},
+                total_affected_clips=pair_total,
+            )
+        )
+        warnings.append(
+            f"Speaker leakage: {len(overlap)} overlapping {speaker_column}(s) "
+            f"between '{split_a}' and '{split_b}' affecting {pair_total} clip(s) "
+            f"({split_a}: {count_a}, {split_b}: {count_b})."
+        )
+
+    affected_clips_by_split = {
+        split_name: int(series.isin(all_overlapping).sum()) if all_overlapping else 0
+        for split_name, series in speakers_by_split.items()
+    }
+    total_affected = sum(affected_clips_by_split.values())
+
+    return SpeakerLeakageResult(
+        mode="split_column",
+        splits_checked=splits,
+        overlapping_speakers=sorted(all_overlapping),
+        affected_clips_by_split=affected_clips_by_split,
+        total_affected_clips=total_affected,
+        pair_overlaps=pair_overlaps,
+        warnings=warnings,
+    )
+
+
 def audit_metadata(
     df: pd.DataFrame,
     gender_imbalance_threshold: float = 0.70,
@@ -441,6 +637,11 @@ def audit_metadata(
                 f"High missing metadata: {unlabeled_accent / total_clips:.0%} of clips lack accent labels."
             )
 
+    speaker_leakage: SpeakerLeakageResult | None = None
+    if "split" in df.columns and speaker_series is not None:
+        speaker_leakage = check_speaker_leakage(df)
+        warnings.extend(speaker_leakage.warnings)
+
     return MetadataAuditResult(
         total_clips=total_clips,
         unique_speakers=unique_speakers,
@@ -450,6 +651,7 @@ def audit_metadata(
         accent_distribution=accent_dist,
         avg_sentence_words=avg_sentence_words,
         warnings=warnings,
+        speaker_leakage=speaker_leakage,
     )
 
 
