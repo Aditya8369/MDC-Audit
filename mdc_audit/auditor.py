@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import html
 import io
 import json
 import math
+import re
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
@@ -722,6 +724,35 @@ def filter_metadata(
     return FilterResult(metadata.iloc[kept].copy(), len(metadata), dict(counts))
 
 
+_DUPLICATE_PREFIX = "Duplicate audio content (SHA-256): "
+_HASH_ERROR_PREFIX = "Unable to hash audio file "
+
+
+def _sha256_file(path: Path) -> str:
+    """Hash the original file bytes without loading the entire recording."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _quote_audio_path(path: str) -> str:
+    """Produce a reversible JSON string that survives Markdown whitespace collapsing."""
+    quoted = json.dumps(path, ensure_ascii=False)
+    # Escape component-edge and repeated spaces, other whitespace, C1 and bidi controls.
+    return re.sub(
+        r'(?<=[ "/]) | (?=[ "/])|[^\S ]|[\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]',
+        lambda match: f"\\u{ord(match[0]):04x}",
+        quoted,
+    )
+
+
+def is_audio_path_warning(warning: str) -> bool:
+    """Identify audit warnings whose filenames need literal presentation."""
+    return warning.startswith((_DUPLICATE_PREFIX, _HASH_ERROR_PREFIX))
+
+
 def audit_audio_directory(
     audio_dir: str | Path,
     max_files: int = 200,
@@ -872,9 +903,20 @@ def audit_audio_directory(
             "match multiple audio files. These matches were left unresolved."
         )
 
+    paths_by_digest: dict[str, set[str]] = {}
     for file_path in audio_files:
+        relative_path = file_path.relative_to(directory).as_posix()
+        # Byte identity and decodability are independent, even for corrupt recordings.
         try:
-            relative_path = file_path.relative_to(directory).as_posix()
+            digest = _sha256_file(file_path)
+        except OSError:
+            warnings.append(
+                f"{_HASH_ERROR_PREFIX}{_quote_audio_path(relative_path)} for duplicate detection."
+            )
+        else:
+            paths_by_digest.setdefault(digest, set()).add(relative_path)
+
+        try:
             sentence = sentence_by_path.get(relative_path)
             item = audit_audio_file(
                 file_path,
@@ -973,6 +1015,11 @@ def audit_audio_directory(
         )
     if metadata is not None and not measured_rates:
         warnings.append("Speaking rate unavailable: no audio files matched metadata sentences.")
+
+    groups = (sorted(paths) for paths in paths_by_digest.values() if len(paths) > 1)
+    for group in sorted(groups):
+        members = ", ".join(_quote_audio_path(path) for path in group)
+        warnings.append(f"{_DUPLICATE_PREFIX}{len(group)} files — {members}.")
 
     return AudioAuditResult(
         files_scanned=files_scanned,
@@ -1226,7 +1273,10 @@ def generate_markdown_report(
 
     lines.append("## 3. Warnings & Action Items")
     if all_warnings:
-        lines.extend(f"- ⚠️ {w}" for w in all_warnings)
+        for warning in all_warnings:
+            if is_audio_path_warning(warning):
+                warning = _card_text(warning)
+            lines.append(f"- ⚠️ {warning}")
     else:
         lines.append("- ✅ No major quality or balance warnings detected.")
     lines.append("")

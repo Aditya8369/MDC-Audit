@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import io
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -27,6 +28,7 @@ from mdc_audit.auditor import (
     generate_json_report,
     generate_markdown_report,
     generate_quarantine_csv,
+    is_audio_path_warning,
     load_metadata_tsv,
 )
 from mdc_audit.sample_data import create_sample_dataset
@@ -209,6 +211,11 @@ if audio_result:
 if all_warnings:
     with st.expander(f"⚠️ {len(all_warnings)} Quality & Balance Warning(s)", expanded=True):
         for w in all_warnings:
+            if is_audio_path_warning(w):
+                # A Markdown code span keeps links and images literal, even with backticks.
+                longest = max((len(run) for run in re.findall("`+", w)), default=0)
+                fence = "`" * (longest + 1)
+                w = f"{fence}{w}{fence}"
             st.warning(w)
 else:
     st.success("✅ No major demographic or audio quality warnings detected.")

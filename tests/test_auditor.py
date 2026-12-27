@@ -1,8 +1,13 @@
 """Unit tests for mdc_audit.auditor and sample dataset generation."""
 
 import csv
+import errno
+import hashlib
+import html
+import io
 import json
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -1611,3 +1616,287 @@ def test_audio_directory_does_not_warn_for_consistent_encoding(tmp_path: Path) -
         or "Inconsistent audio subtypes" in warning
         for warning in result.warnings
     )
+
+
+_DUPLICATE_PREFIX = "Duplicate audio content (SHA-256): "
+
+
+def _duplicate_warnings(result):
+    return [w for w in result.warnings if w.startswith(_DUPLICATE_PREFIX)]
+
+
+def _write_copies(root, *names, frequency=440):
+    paths = [root / name for name in names]
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    # Include a quiet lead-in so the SNR estimator has a noise floor.
+    signal = 0.5 * np.sin(2 * np.pi * frequency * np.arange(8000) / 8000)
+    signal[:1600] *= 0.01
+    sf.write(paths[0], signal, 8000)
+    for path in paths[1:]:
+        shutil.copyfile(paths[0], path)
+
+
+def _hash_helper():
+    assert hasattr(auditor, "_sha256_file"), "Missing auditor._sha256_file"
+    return auditor._sha256_file
+
+
+@pytest.mark.parametrize("names", [
+    ("a.wav", "b.wav"),
+    ("a.wav", "nested/b.wav", "other/c.wav"),
+    ("test/a.wav", "train/a.wav"),
+])
+def test_duplicate_audio_group(tmp_path, names):
+    _write_copies(tmp_path, *names)
+    result = audit_audio_directory(tmp_path)
+    members = ", ".join(f'"{name}"' for name in names)
+    assert _duplicate_warnings(result) == [f"{_DUPLICATE_PREFIX}{len(names)} files — {members}."]
+    assert result.warnings[-1] == _duplicate_warnings(result)[0]
+
+
+def test_duplicate_audio_groups_are_deterministic(tmp_path):
+    _write_copies(tmp_path, "y.wav", "b.wav")
+    _write_copies(tmp_path, "z.wav", "a.wav", frequency=220)
+    for _ in range(2):
+        assert _duplicate_warnings(audit_audio_directory(tmp_path)) == [
+            'Duplicate audio content (SHA-256): 2 files — "a.wav", "z.wav".',
+            'Duplicate audio content (SHA-256): 2 files — "b.wav", "y.wav".',
+        ]
+
+
+def test_duplicate_audio_includes_orphans(tmp_path):
+    _write_copies(tmp_path, "a.wav", "b.wav")
+    meta = pd.DataFrame({"path": ["a.wav"], "sentence": ["hello"]})
+    result = audit_audio_directory(tmp_path, metadata=meta)
+    assert result.orphan_audio_files == 1
+    assert "1 audio file(s) are not referenced in metadata." in result.warnings
+    assert result.warnings[-1] == _DUPLICATE_PREFIX + '2 files — "a.wav", "b.wav".'
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_duplicate_audio_respects_max_files(tmp_path, limit):
+    _write_copies(tmp_path, "c.wav", "a.wav", "b.wav")
+    result = audit_audio_directory(tmp_path, max_files=limit)
+    assert result.files_scanned == limit
+    pair = _DUPLICATE_PREFIX + '2 files — "a.wav", "b.wav".'
+    assert _duplicate_warnings(result) == ([] if limit == 1 else [pair])
+
+
+def test_duplicate_audio_hashes_selected_paths_once(tmp_path, monkeypatch):
+    _write_copies(tmp_path, "c.wav", "a.wav", "b.wav")
+    original = _hash_helper()
+    calls = []
+
+    def record(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(auditor, "_sha256_file", record)
+    meta = pd.DataFrame({"path": ["a.wav"] * 2, "sentence": ["one", "two"]})
+    audit_audio_directory(tmp_path, max_files=2, metadata=meta)
+    assert sorted(calls) == [tmp_path / "a.wav", tmp_path / "b.wav"]
+
+
+@pytest.mark.parametrize("kind", ["markdown", "html", "json", "csv", "card"])
+def test_duplicate_audio_reports(tmp_path, kind):
+    _write_copies(tmp_path, "a.wav", "b.wav")
+    result = audit_audio_directory(tmp_path)
+    expected = _DUPLICATE_PREFIX + '2 files — "a.wav", "b.wav".'
+    if kind == "json":
+        data = json.loads(generate_json_report("demo", audio=result))
+        assert expected in data["warnings"]
+        assert expected in data["audio"]["warnings"]
+    elif kind == "csv":
+        rows = csv.DictReader(io.StringIO(generate_csv_report("demo", audio=result)))
+        assert expected in [r["value"] for r in rows if r["section"] == "warning"]
+    elif kind == "html":
+        assert html.escape(expected) in generate_html_report("demo", audio=result)
+    elif kind == "card":
+        assert expected in auditor.generate_dataset_card("demo", audio=result)
+    else:
+        assert expected in generate_markdown_report("demo", audio=result)
+
+
+def test_duplicate_audio_hash_failure(tmp_path, monkeypatch):
+    _write_copies(tmp_path, "a.wav", "nested/b.wav", "z.wav")
+    original = _hash_helper()
+
+    def fail_one(path):
+        if path == tmp_path / "nested/b.wav":
+            raise OSError(f"private detail: {path}")
+        return original(path)
+
+    monkeypatch.setattr(auditor, "_sha256_file", fail_one)
+    result = audit_audio_directory(tmp_path)
+    assert result.files_scanned == 3
+    assert result.total_duration_sec == 3
+    assert result.unreadable_files == []
+    assert 'Unable to hash audio file "nested/b.wav" for duplicate detection.' in result.warnings
+    assert all("private detail" not in w and str(tmp_path) not in w for w in result.warnings)
+    assert _duplicate_warnings(result) == [_DUPLICATE_PREFIX + '2 files — "a.wav", "z.wav".']
+    assert auditor.collect_quarantine_clips(result) == []
+
+
+def test_duplicate_audio_corrupt_copies(tmp_path):
+    (tmp_path / "a.wav").write_bytes(b"invalid audio")
+    shutil.copyfile(tmp_path / "a.wav", tmp_path / "b.wav")
+    result = audit_audio_directory(tmp_path)
+    assert result.files_scanned == 0
+    assert result.unreadable_files == ["a.wav", "b.wav"]
+    for name in result.unreadable_files:
+        assert any(w.startswith(f"Failed to read {name}:") for w in result.warnings)
+    assert _duplicate_warnings(result) == [_DUPLICATE_PREFIX + '2 files — "a.wav", "b.wav".']
+
+
+def test_sha256_file_reads_bounded_chunks(tmp_path, monkeypatch):
+    digest = _hash_helper()
+    chunk = 1024 * 1024
+    payload = bytes(range(256)) * 8192 + b"tail"
+    path = tmp_path / "large.wav"
+    path.write_bytes(payload)
+    reads = []
+
+    class RecordingStream(io.BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= chunk
+            reads.append(size)
+            return super().read(size)
+
+    def open_stream(self, mode="r"):
+        assert self == path and mode == "rb"
+        return RecordingStream(payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", open_stream)
+        actual = digest(path)
+    assert actual == hashlib.sha256(payload).hexdigest()
+    assert len(reads) >= 3 and max(reads) == chunk
+
+
+def test_duplicate_audio_does_not_quarantine(tmp_path):
+    _write_copies(tmp_path, "a.wav", "b.wav")
+    result = audit_audio_directory(tmp_path)
+    assert auditor.collect_quarantine_clips(result) == []
+    assert _duplicate_warnings(result)
+
+
+def test_duplicate_audio_unusual_paths(tmp_path):
+    name = "café & [mix].wav"
+    if os.name != "nt":
+        name = 'café & [mix] <tag> "take"\n2.wav'
+    _write_copies(tmp_path, "a.wav", name)
+    result = audit_audio_directory(tmp_path)
+    expected = _DUPLICATE_PREFIX + f'2 files — "a.wav", {json.dumps(name, ensure_ascii=False)}.'
+    assert _duplicate_warnings(result) == [expected]
+    assert html.escape(expected) in generate_html_report("demo", audio=result)
+    assert expected in json.loads(generate_json_report("demo", audio=result))["warnings"]
+    assert r"café &amp; \[mix\]" in auditor.generate_dataset_card("demo", audio=result)
+
+
+def test_duplicate_audio_symlink_alias(tmp_path):
+    _write_copies(tmp_path, "a.wav")
+    try:
+        (tmp_path / "alias.wav").symlink_to(tmp_path / "a.wav")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or exc.errno in (errno.EPERM, errno.ENOTSUP):
+            pytest.skip("File symlinks unavailable on this system")
+        raise
+    result = audit_audio_directory(tmp_path)
+    assert result.files_scanned == 2
+    assert _duplicate_warnings(result) == [_DUPLICATE_PREFIX + '2 files — "a.wav", "alias.wav".']
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_duplicate_audio_unique_files(tmp_path, count):
+    for i in range(count):
+        _write_copies(tmp_path, f"{i}.wav", frequency=220 * (i + 1))
+    result = audit_audio_directory(tmp_path)
+    assert result.files_scanned == count
+    assert result.total_duration_sec == count
+    assert not _duplicate_warnings(result)
+
+
+def test_duplicate_audio_metadata_references(tmp_path):
+    _write_copies(tmp_path, "a.wav")
+    meta = pd.DataFrame({"path": ["a.wav", "a.wav", "missing.wav"], "sentence": ["hi"] * 3})
+    result = audit_audio_directory(tmp_path, metadata=meta)
+    assert result.files_scanned == 1
+    assert result.missing_on_disk_clips == 1
+    assert "1 metadata-referenced clip(s) are missing on disk." in result.warnings
+    assert not _duplicate_warnings(result)
+
+
+def test_duplicate_audio_preserves_metrics(tmp_path):
+    signal = np.zeros(8000)
+    signal[:1600] = 1
+    sf.write(tmp_path / "a.wav", signal, 8000)
+    shutil.copyfile(tmp_path / "a.wav", tmp_path / "b.wav")
+    result = audit_audio_directory(tmp_path)
+    assert result.file_metrics == [audit_audio_file(tmp_path / n) for n in ("a.wav", "b.wav")]
+    assert result.total_duration_sec == 2
+    assert result.avg_duration_sec == 1
+    assert result.sample_rates == {8000: 2}
+    assert result.clipped_files == result.high_silence_files == 2
+    assert any("2 clip(s) show amplitude clipping" in w for w in result.warnings)
+    assert any("2 clip(s) contain >= 50% silence" in w for w in result.warnings)
+
+
+def test_duplicate_audio_report_schemas(tmp_path):
+    _write_copies(tmp_path, "a.wav", "b.wav")
+    result = audit_audio_directory(tmp_path)
+    data = json.loads(generate_json_report("demo", audio=result))
+    assert set(data) == {"dataset_name", "license", "metadata", "audio", "warnings"}
+    assert data["warnings"] == data["audio"]["warnings"] == result.warnings
+    assert len(data["audio"]["file_metrics"]) == 2
+    rows = csv.DictReader(io.StringIO(generate_csv_report("demo", audio=result)))
+    assert rows.fieldnames == ["section", "metric", "value"]
+    assert [r["value"] for r in rows if r["section"] == "warning"] == result.warnings
+
+
+@pytest.mark.parametrize("render", [generate_markdown_report, auditor.generate_dataset_card])
+def test_duplicate_audio_reports_preserve_path_whitespace(tmp_path, render):
+    _write_copies(tmp_path, "a b.wav", "a  b.wav", " lead.wav")
+    result = audit_audio_directory(tmp_path)
+    result.warnings.append("Unrelated warning.")
+    report = render("demo", audio=result)
+    assert "Unrelated warning." in report
+    assert '"a b.wav"' in report
+    # Markdown escapes each literal backslash once before rendering.
+    assert r'"a\\u0020\\u0020b.wav"' in report
+    assert r'"\\u0020lead.wav"' in report
+
+
+@pytest.mark.parametrize("path", [
+    "a\u009b\u202e.wav",
+    "b\u0080\u009f\u061c\u200e\u200f\u202a\u202c\u2066\u2069.wav",
+    " dir/ clip.wav ",
+    'café हिन्दी "mix"\n\r\u2028\u2029.wav',
+    r"literal\u202e\u0020.wav",
+])
+def test_duplicate_audio_quotes_display_controls(path):
+    quoted = auditor._quote_audio_path(path)
+    assert json.loads(quoted) == path
+    assert len(quoted.splitlines()) == 1
+    if path.startswith("café"):
+        assert "café हिन्दी" in quoted
+    assert not any(c in quoted for c in "\u009b\u202e\u0080\u009f\u061c\u200e\u200f\u202a\u202c\u2066\u2069")
+    if path.startswith(" "):
+        assert " " not in quoted
+
+
+def test_duplicate_audio_control_filenames(tmp_path, monkeypatch):
+    _write_copies(tmp_path, "a.wav", "b\u009b.wav", "c\u202e.wav")
+    original = _hash_helper()
+
+    def fail_one(path):
+        if path.name.startswith("b"):
+            raise PermissionError
+        return original(path)
+
+    monkeypatch.setattr(auditor, "_sha256_file", fail_one)
+    result = audit_audio_directory(tmp_path)
+    assert r'Unable to hash audio file "b\u009b.wav" for duplicate detection.' in result.warnings
+    assert _duplicate_warnings(result) == [
+        _DUPLICATE_PREFIX + r'2 files — "a.wav", "c\u202e.wav".'
+    ]
