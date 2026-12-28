@@ -1976,3 +1976,67 @@ def test_audit_metadata_and_reports_flag_speaker_leakage() -> None:
 
     json_report = json.loads(generate_json_report("Leak Test", meta=meta))
     assert any("Speaker leakage:" in w for w in json_report["metadata"]["warnings"])
+
+
+def test_audit_metadata_transcript_hygiene_flags_and_reports() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["s1", "s2", "s3", "s4", "s5", "s6"],
+            "sentence": [
+                "   ",
+                "I have 42 apples",
+                "Visit https://example.com today",
+                "Hello <b>world</b>",
+                "Bad\x00char here",
+                "Clean sentence here",
+            ],
+        }
+    )
+    meta = audit_metadata(df)
+    assert meta.transcript_hygiene is not None
+    assert meta.transcript_hygiene.empty_or_whitespace == 1
+    assert meta.transcript_hygiene.unexpanded_digits == 1
+    assert meta.transcript_hygiene.urls_or_html == 2
+    assert meta.transcript_hygiene.non_printable_chars == 1
+
+    assert any("empty or whitespace-only" in w for w in meta.warnings)
+    assert any("unexpanded digits (0-9)" in w for w in meta.warnings)
+    assert any("URLs or HTML tags" in w for w in meta.warnings)
+    assert any("unusual non-printable characters" in w for w in meta.warnings)
+
+    md_report = generate_markdown_report("Hygiene Test", meta=meta)
+    assert "### Transcript Hygiene" in md_report
+    assert "**Empty / Whitespace-Only Sentences:** 1" in md_report
+    assert "**Unexpanded Digits (0-9):** 1" in md_report
+    assert "**URLs or HTML Tags:** 2" in md_report
+    assert "**Non-Printable Characters:** 1" in md_report
+
+    json_report = json.loads(generate_json_report("Hygiene Test", meta=meta))
+    assert json_report["metadata"]["transcript_hygiene"] == {
+        "empty_or_whitespace": 1,
+        "unexpanded_digits": 1,
+        "urls_or_html": 2,
+        "non_printable_chars": 1,
+    }
+    assert any("Transcript hygiene:" in w for w in json_report["warnings"])
+
+    html_report = generate_html_report("Hygiene Test", meta=meta)
+    assert "<h3>Transcript Hygiene</h3>" in html_report
+    assert "Unexpanded Digits (0-9)" in html_report
+    assert "URLs or HTML Tags" in html_report
+
+
+def test_audit_metadata_transcript_hygiene_clean() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["s1", "s2"],
+            "sentence": ["Hello world", "Good morning"],
+        }
+    )
+    meta = audit_metadata(df)
+    assert meta.transcript_hygiene is not None
+    assert meta.transcript_hygiene.empty_or_whitespace == 0
+    assert meta.transcript_hygiene.unexpanded_digits == 0
+    assert meta.transcript_hygiene.urls_or_html == 0
+    assert meta.transcript_hygiene.non_printable_chars == 0
+    assert not any("Transcript hygiene:" in w for w in meta.warnings)

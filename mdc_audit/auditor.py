@@ -81,6 +81,16 @@ class SpeakerLeakageResult:
 
 
 @dataclass
+class TranscriptHygieneResult:
+    """Counts of transcript hygiene issues detected in metadata sentences."""
+
+    empty_or_whitespace: int = 0
+    unexpanded_digits: int = 0
+    urls_or_html: int = 0
+    non_printable_chars: int = 0
+
+
+@dataclass
 class MetadataAuditResult:
     """Summary of demographic, text, and completeness checks on dataset metadata."""
 
@@ -93,6 +103,7 @@ class MetadataAuditResult:
     avg_sentence_words: float | None
     warnings: list[str] = field(default_factory=list)
     speaker_leakage: SpeakerLeakageResult | None = None
+    transcript_hygiene: TranscriptHygieneResult | None = None
 
 
 @dataclass
@@ -543,6 +554,42 @@ def check_speaker_leakage(
     )
 
 
+_URL_OR_HTML_RE = re.compile(r"(?:https?://\S+|www\.\S+|<[^>]+>)", re.IGNORECASE)
+_DIGIT_RE = re.compile(r"[0-9]")
+
+
+def analyze_transcript_hygiene(sentences: Sequence[Any]) -> TranscriptHygieneResult:
+    """Count empty/whitespace, digit, URL/HTML, and non-printable issues in sentences."""
+    empty_or_whitespace = 0
+    unexpanded_digits = 0
+    urls_or_html = 0
+    non_printable_chars = 0
+
+    for value in sentences:
+        if pd.isna(value):
+            continue
+        text = str(value)
+        if not text.strip():
+            empty_or_whitespace += 1
+            continue
+        if _DIGIT_RE.search(text):
+            unexpanded_digits += 1
+        if _URL_OR_HTML_RE.search(text):
+            urls_or_html += 1
+        if any(
+            unicodedata.category(ch).startswith("C") and ch not in ("\t", "\n", "\r")
+            for ch in text
+        ):
+            non_printable_chars += 1
+
+    return TranscriptHygieneResult(
+        empty_or_whitespace=empty_or_whitespace,
+        unexpanded_digits=unexpanded_digits,
+        urls_or_html=urls_or_html,
+        non_printable_chars=non_printable_chars,
+    )
+
+
 def audit_metadata(
     df: pd.DataFrame,
     gender_imbalance_threshold: float = 0.70,
@@ -593,6 +640,30 @@ def audit_metadata(
         duplicate_count = int(sentence_series.dropna().astype(str).duplicated().sum())
         if duplicate_count > 0:
             warnings.append(f"Duplicate sentences: {duplicate_count} duplicate sentence entries found.")
+
+    transcript_hygiene: TranscriptHygieneResult | None = None
+    if sentence_series is not None:
+        transcript_hygiene = analyze_transcript_hygiene(sentence_series.tolist())
+        if transcript_hygiene.empty_or_whitespace:
+            warnings.append(
+                f"Transcript hygiene: {transcript_hygiene.empty_or_whitespace} "
+                "empty or whitespace-only sentence(s) found."
+            )
+        if transcript_hygiene.unexpanded_digits:
+            warnings.append(
+                f"Transcript hygiene: {transcript_hygiene.unexpanded_digits} "
+                "sentence(s) contain unexpanded digits (0-9)."
+            )
+        if transcript_hygiene.urls_or_html:
+            warnings.append(
+                f"Transcript hygiene: {transcript_hygiene.urls_or_html} "
+                "sentence(s) contain URLs or HTML tags."
+            )
+        if transcript_hygiene.non_printable_chars:
+            warnings.append(
+                f"Transcript hygiene: {transcript_hygiene.non_printable_chars} "
+                "sentence(s) contain unusual non-printable characters."
+            )
 
     if sentence_series is not None:
         script_summary = analyze_unicode_scripts(sentence_series.tolist())
@@ -652,6 +723,7 @@ def audit_metadata(
         avg_sentence_words=avg_sentence_words,
         warnings=warnings,
         speaker_leakage=speaker_leakage,
+        transcript_hygiene=transcript_hygiene,
     )
 
 
@@ -1424,6 +1496,18 @@ def generate_markdown_report(
                 "",
             ]
         )
+        if meta.transcript_hygiene is not None:
+            hygiene = meta.transcript_hygiene
+            lines.extend(
+                [
+                    "### Transcript Hygiene",
+                    f"- **Empty / Whitespace-Only Sentences:** {hygiene.empty_or_whitespace}",
+                    f"- **Unexpanded Digits (0-9):** {hygiene.unexpanded_digits}",
+                    f"- **URLs or HTML Tags:** {hygiene.urls_or_html}",
+                    f"- **Non-Printable Characters:** {hygiene.non_printable_chars}",
+                    "",
+                ]
+            )
 
     if audio is not None:
         lines.extend(
@@ -1752,6 +1836,21 @@ def generate_html_report(
         parts.append(_html_distribution_table(meta.age_distribution, "Age Distribution"))
         parts.append("<h3>Top Accents</h3>")
         parts.append(_html_distribution_table(meta.accent_distribution, "Top Accents"))
+        if meta.transcript_hygiene is not None:
+            hygiene = meta.transcript_hygiene
+            parts.append("<h3>Transcript Hygiene</h3>")
+            parts.append(
+                '<table class="data"><tbody>'
+                + _html_metric_rows(
+                    [
+                        ("Empty / Whitespace-Only Sentences", hygiene.empty_or_whitespace),
+                        ("Unexpanded Digits (0-9)", hygiene.unexpanded_digits),
+                        ("URLs or HTML Tags", hygiene.urls_or_html),
+                        ("Non-Printable Characters", hygiene.non_printable_chars),
+                    ]
+                )
+                + "</tbody></table>"
+            )
     else:
         parts.append('<p class="muted">No metadata was provided for this audit.</p>')
     parts.append("</section>")
