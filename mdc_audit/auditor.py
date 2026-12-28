@@ -1311,6 +1311,70 @@ def generate_quarantine_csv(
     return output.getvalue()
 
 
+
+@dataclass(frozen=True)
+class LicenseInfo:
+    """What the auditor knows about a dataset license."""
+
+    license_id: str | None
+    status: str  # "recognized", "unverified" or "unrecognized"
+    reminders: tuple[str, ...] = ()
+    warning: str | None = None
+
+
+_ATTRIBUTION = (
+    "Attribution required: credit the creators, link to the license and state any changes."
+)
+_SHARE_ALIKE = (
+    "Share-alike: distribute adapted material under the same or a compatible license."
+)
+_NON_COMMERCIAL = "Non-commercial: commercial use is not permitted by this license."
+_NO_DERIVATIVES = "No derivatives: do not distribute modified versions of the material."
+
+_LICENSE_REMINDERS: dict[str, tuple[str, ...]] = {
+    "CC0-1.0": (
+        "No attribution legally required; crediting the source is still good practice.",
+    ),
+    "CC-BY-4.0": (_ATTRIBUTION,),
+    "CC-BY-SA-4.0": (_ATTRIBUTION, _SHARE_ALIKE),
+    "CC-BY-NC-4.0": (_ATTRIBUTION, _NON_COMMERCIAL),
+    "CC-BY-NC-SA-4.0": (_ATTRIBUTION, _NON_COMMERCIAL, _SHARE_ALIKE),
+    "CC-BY-ND-4.0": (_ATTRIBUTION, _NO_DERIVATIVES),
+    "CC-BY-NC-ND-4.0": (_ATTRIBUTION, _NON_COMMERCIAL, _NO_DERIVATIVES),
+        "NOODL-1.0": (
+        (
+            "NOODL terms can differ by user: read the full license, including "
+            "attribution and benefit-sharing conditions."
+        ),
+    ),
+}
+_LICENSE_LOOKUP = {key.casefold(): key for key in _LICENSE_REMINDERS}
+_LICENSE_LOOKUP["cc0"] = "CC0-1.0"
+_UNVERIFIED_NAMES = {"", "unknown", "unverified", "n/a", "none"}
+
+
+def get_license_info(license_name: str | None) -> LicenseInfo:
+    """Match a license ID exactly (ignoring case and extra spaces), never by guessing."""
+    key = " ".join((license_name or "").split()).casefold()
+    license_id = _LICENSE_LOOKUP.get(key)
+    if license_id:
+        return LicenseInfo(license_id, "recognized", _LICENSE_REMINDERS[license_id])
+    if key in _UNVERIFIED_NAMES or "unverified" in key or key.startswith("verify "):
+        return LicenseInfo(
+            None,
+            "unverified",
+            warning=(
+                "License is unknown or unverified: confirm the terms on the dataset's "
+                "Mozilla Data Collective page before use or redistribution."
+            ),
+        )
+    return LicenseInfo(
+        None,
+        "unrecognized",
+        warning="License is not recognized (custom or misspelled): review its full terms manually.",
+    )
+
+
 def _card_text(value: str) -> str:
     """Keep user-provided labels on one line and out of Markdown markup."""
     text = html.escape(" ".join(value.split()), quote=False)
@@ -1357,7 +1421,11 @@ def generate_dataset_card(
         "",
         "## Demographic Balance",
         "",
-    ]
+    ]   
+    info = get_license_info(license_name)
+    if info.reminders:
+        # Insert above the "Demographic Balance" heading (the last 3 lines).
+        lines[-3:-3] = [*(f"- {r}" for r in info.reminders), ""]
     if meta is None:
         lines.append("Metadata was not audited.")
     else:
@@ -1385,6 +1453,8 @@ def generate_dataset_card(
             f"- Unreadable files: {len(audio.unreadable_files)}",
         ])
     warnings = [w for result in (meta, audio) if result for w in result.warnings]
+    if info.warning:
+        warnings.append(info.warning)
     if warnings:
         lines.extend(["", "## Audit warnings", ""])
         lines.extend(f"- {_card_text(w)}" for w in warnings)
@@ -1404,6 +1474,10 @@ def generate_markdown_report(
         f"**Dataset License:** `{license_name}`",
         "",
     ]
+    info = get_license_info(license_name)
+    lines.extend(f"- {reminder}" for reminder in info.reminders)
+    if info.reminders:
+        lines.append("")
 
     if meta is not None:
         lines.extend(
@@ -1473,6 +1547,8 @@ def generate_markdown_report(
     if audio:
         all_warnings.extend(audio.warnings)
 
+    if info.warning:
+        all_warnings.append(info.warning)
     lines.append("## 3. Warnings & Action Items")
     if all_warnings:
         for warning in all_warnings:
@@ -1505,9 +1581,13 @@ def _report_data(
         warnings.extend(meta.warnings)
     if audio is not None:
         warnings.extend(audio.warnings)
+    info = get_license_info(license_name)
+    if info.warning:
+        warnings.append(info.warning)
     return {
         "dataset_name": dataset_name,
         "license": license_name,
+        "license_info": {**asdict(info), "reminders": list(info.reminders)},
         "metadata": asdict(meta) if meta is not None else None,
         "audio": asdict(audio) if audio is not None else None,
         "warnings": warnings,
@@ -1549,6 +1629,7 @@ def generate_csv_report(
                 rendered = "" if value is None else str(value)
             rows.append((section, key, rendered))
 
+    add_values("license", report["license_info"])
     if meta is not None:
         add_values("metadata", asdict(meta))
     if audio is not None:
@@ -1727,6 +1808,10 @@ def generate_html_report(
         "</header>",
     ]
 
+    reminders = data["license_info"]["reminders"]
+    if reminders:
+        items = "".join(f"<li>{_html_escape(r)}</li>" for r in reminders)
+        parts.append(f"<ul>{items}</ul>")
     parts.append('<section id="metadata">')
     parts.append("<h2>1. Metadata &amp; Demographic Balance</h2>")
     if meta is not None:
