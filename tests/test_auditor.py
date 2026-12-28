@@ -22,6 +22,7 @@ from mdc_audit.auditor import (
     audit_audio_directory,
     audit_audio_file,
     audit_metadata,
+    check_speaker_leakage,
     detect_metadata_schema,
     generate_csv_report,
     generate_html_report,
@@ -1900,3 +1901,78 @@ def test_duplicate_audio_control_filenames(tmp_path, monkeypatch):
     assert _duplicate_warnings(result) == [
         _DUPLICATE_PREFIX + r'2 files — "a.wav", "c\u202e.wav".'
     ]
+
+
+def test_check_speaker_leakage_split_column_detects_overlap() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["spk1", "spk1", "spk2", "spk1", "spk3", "spk2", "spk4"],
+            "split": ["train", "train", "train", "dev", "dev", "test", "test"],
+            "sentence": ["a", "b", "c", "d", "e", "f", "g"],
+        }
+    )
+    result = check_speaker_leakage(df)
+    assert result.mode == "split_column"
+    assert result.splits_checked == ["train", "dev", "test"]
+    assert result.overlapping_speakers == ["spk1", "spk2"]
+    assert result.affected_clips_by_split == {"train": 3, "dev": 1, "test": 1}
+    assert result.total_affected_clips == 5
+    assert len(result.pair_overlaps) == 2
+    assert any("Speaker leakage:" in w and "train" in w and "dev" in w for w in result.warnings)
+    assert any("Speaker leakage:" in w and "train" in w and "test" in w for w in result.warnings)
+
+
+def test_check_speaker_leakage_split_column_no_overlap() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["spk1", "spk2", "spk3", "spk4"],
+            "split": ["train", "train", "dev", "test"],
+            "sentence": ["a", "b", "c", "d"],
+        }
+    )
+    result = check_speaker_leakage(df)
+    assert result.overlapping_speakers == []
+    assert result.total_affected_clips == 0
+    assert result.pair_overlaps == []
+    assert result.warnings == []
+
+
+def test_check_speaker_leakage_two_tsvs(tmp_path: Path) -> None:
+    train_tsv = tmp_path / "train.tsv"
+    test_tsv = tmp_path / "test.tsv"
+    pd.DataFrame(
+        {"client_id": ["s1", "s1", "s2"], "sentence": ["a", "b", "c"]}
+    ).to_csv(train_tsv, sep="\t", index=False)
+    pd.DataFrame(
+        {"client_id": ["s1", "s3"], "sentence": ["d", "e"]}
+    ).to_csv(test_tsv, sep="\t", index=False)
+
+    result = check_speaker_leakage(
+        train_tsv, test_tsv, primary_name="train", secondary_name="test"
+    )
+    assert result.mode == "two_tables"
+    assert result.overlapping_speakers == ["s1"]
+    assert result.affected_clips_by_split == {"train": 2, "test": 1}
+    assert result.total_affected_clips == 3
+    assert len(result.warnings) == 1
+    assert "affecting 3 clip(s)" in result.warnings[0]
+
+
+def test_audit_metadata_and_reports_flag_speaker_leakage() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["spk_leak", "spk_only_train", "spk_leak"],
+            "split": ["train", "train", "test"],
+            "sentence": ["hello", "world", "test"],
+        }
+    )
+    meta = audit_metadata(df)
+    assert meta.speaker_leakage is not None
+    assert meta.speaker_leakage.overlapping_speakers == ["spk_leak"]
+    assert any("Speaker leakage:" in w for w in meta.warnings)
+
+    md_report = generate_markdown_report("Leak Test", meta=meta)
+    assert "Speaker leakage:" in md_report
+
+    json_report = json.loads(generate_json_report("Leak Test", meta=meta))
+    assert any("Speaker leakage:" in w for w in json_report["metadata"]["warnings"])
