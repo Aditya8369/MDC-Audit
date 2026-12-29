@@ -19,9 +19,11 @@ import streamlit as st
 from mdc_audit import __version__
 from mdc_audit.audio_preview import list_flagged_wav_clips, read_wav_preview
 from mdc_audit.auditor import (
+    AUDIO_FAILURE_CATEGORIES,
     adapt_metadata,
     audit_audio_directory,
     audit_metadata,
+    filter_audio_metrics_df,
     generate_csv_report,
     generate_dataset_card,
     generate_html_report,
@@ -411,7 +413,33 @@ with tab_audio:
 
         st.metric("Noisy Clips (SNR below threshold)", audio_result.noisy_files)
         st.subheader("Per-Clip Audio Metrics")
-        st.dataframe(audio_df, use_container_width=True)
+        filter_col, search_col = st.columns(2)
+        with filter_col:
+            selected_failures = st.multiselect(
+                "Filter by failure category",
+                options=list(AUDIO_FAILURE_CATEGORIES),
+                default=[],
+                key="audio_health_failure_filter",
+            )
+        with search_col:
+            filename_query = st.text_input(
+                "Search by filename",
+                value="",
+                placeholder="e.g. sample_clip_002.wav",
+                key="audio_health_filename_search",
+            )
+
+        filtered_audio_df = filter_audio_metrics_df(
+            audio_df,
+            failure_categories=selected_failures,
+            filename_query=filename_query,
+            silence_warn_ratio=silence_percent / 100,
+            snr_threshold_db=snr_threshold_db,
+        )
+        st.caption(f"Showing {len(filtered_audio_df)} of {len(audio_df)} clip(s).")
+        if filtered_audio_df.empty:
+            st.info("No clips match the selected failure filters or filename search.")
+        st.dataframe(filtered_audio_df, use_container_width=True)
 
         # Duration-weighted demographic balance
         if audio_result.gender_duration_hours or audio_result.accent_duration_hours:

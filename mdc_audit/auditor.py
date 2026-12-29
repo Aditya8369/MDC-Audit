@@ -1244,6 +1244,81 @@ def audit_audio_directory(
     )
 
 
+AUDIO_FAILURE_CATEGORIES: tuple[str, ...] = (
+    "clipped",
+    "high_silence",
+    "noisy_snr",
+    "high_dc_offset",
+    "edge_silence",
+)
+
+
+def filter_audio_metrics_df(
+    df: pd.DataFrame,
+    *,
+    failure_categories: Sequence[str] | None = None,
+    filename_query: str = "",
+    silence_warn_ratio: float = 0.50,
+    snr_threshold_db: float | None = 20.0,
+    dc_offset_threshold: float = 0.01,
+) -> pd.DataFrame:
+    """Filter a per-clip audio metrics DataFrame by failure categories and filename substring."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("df must be a pandas DataFrame")
+
+    categories = [str(cat) for cat in (failure_categories or ())]
+    invalid = [cat for cat in categories if cat not in AUDIO_FAILURE_CATEGORIES]
+    if invalid:
+        raise ValueError(f"Unsupported audio failure category: {', '.join(invalid)}")
+
+    if df.empty:
+        return df.copy()
+
+    combined_mask = pd.Series(True, index=df.index)
+
+    if categories:
+        failure_mask = pd.Series(False, index=df.index)
+        for cat in categories:
+            if cat == "clipped" and "is_clipped" in df.columns:
+                failure_mask |= df["is_clipped"].fillna(False).astype(bool)
+            elif cat == "high_silence" and "silence_ratio" in df.columns:
+                ratios = pd.to_numeric(df["silence_ratio"], errors="coerce").fillna(0.0)
+                failure_mask |= ratios >= silence_warn_ratio
+            elif cat == "noisy_snr":
+                flag_noisy = (
+                    df["snr_flag"].fillna("").astype(str).eq("noisy")
+                    if "snr_flag" in df.columns
+                    else pd.Series(False, index=df.index)
+                )
+                if snr_threshold_db is not None and "snr_db" in df.columns:
+                    snr_vals = pd.to_numeric(df["snr_db"], errors="coerce")
+                    db_noisy = snr_vals.notna() & (snr_vals < snr_threshold_db)
+                    failure_mask |= flag_noisy | db_noisy
+                else:
+                    failure_mask |= flag_noisy
+            elif cat == "high_dc_offset" and "dc_offset" in df.columns:
+                offsets = pd.to_numeric(df["dc_offset"], errors="coerce").fillna(0.0)
+                failure_mask |= offsets > dc_offset_threshold
+            elif cat == "edge_silence" and "edge_silence_flag" in df.columns:
+                failure_mask |= df["edge_silence_flag"].fillna(False).astype(bool)
+        combined_mask &= failure_mask
+
+    cleaned_query = filename_query.strip()
+    if cleaned_query:
+        if "filename" in df.columns:
+            name_mask = (
+                df["filename"]
+                .fillna("")
+                .astype(str)
+                .str.contains(cleaned_query, case=False, na=False, regex=False)
+            )
+            combined_mask &= name_mask
+        else:
+            combined_mask &= False
+
+    return df.loc[combined_mask].copy()
+
+
 def collect_quarantine_clips(
     audio: AudioAuditResult | None,
     *,
