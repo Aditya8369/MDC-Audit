@@ -393,7 +393,7 @@ def test_html_report_escapes_dataset_values() -> None:
 
 
 def test_html_report_handles_missing_sections() -> None:
-    report = generate_html_report("Empty Audit")
+    report = generate_html_report("Empty Audit", license_name="CC0-1.0")
 
     assert "No metadata was provided for this audit." in report
     assert "No audio was scanned for this audit." in report
@@ -1846,11 +1846,12 @@ def test_duplicate_audio_preserves_metrics(tmp_path):
 def test_duplicate_audio_report_schemas(tmp_path):
     _write_copies(tmp_path, "a.wav", "b.wav")
     result = audit_audio_directory(tmp_path)
-    data = json.loads(generate_json_report("demo", audio=result))
-    assert set(data) == {"dataset_name", "license", "metadata", "audio", "warnings"}
+    data = json.loads(generate_json_report("demo", audio=result, license_name="CC0-1.0"))
+    assert set(data) == {"dataset_name", "license", "license_info", "metadata", "audio", "warnings"}
     assert data["warnings"] == data["audio"]["warnings"] == result.warnings
     assert len(data["audio"]["file_metrics"]) == 2
-    rows = csv.DictReader(io.StringIO(generate_csv_report("demo", audio=result)))
+    report = generate_csv_report("demo", audio=result, license_name="CC0-1.0")
+    rows = csv.DictReader(io.StringIO(report))
     assert rows.fieldnames == ["section", "metric", "value"]
     assert [r["value"] for r in rows if r["section"] == "warning"] == result.warnings
 
