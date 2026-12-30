@@ -81,6 +81,32 @@ class SpeakerLeakageResult:
 
 
 @dataclass
+class SentenceLeakagePair:
+    """Sentence overlap details between two dataset splits."""
+
+    split_a: str
+    split_b: str
+    overlapping_sentence_count: int
+    sample_leaked_sentences: list[str]
+    affected_clips: dict[str, int]
+    total_affected_clips: int
+
+
+@dataclass
+class SentenceLeakageResult:
+    """Summary of normalized sentence overlap across dataset splits."""
+
+    mode: str
+    splits_checked: list[str]
+    overlapping_sentence_count: int
+    sample_leaked_sentences: list[str]
+    affected_clips_by_split: dict[str, int]
+    total_affected_clips: int
+    pair_overlaps: list[SentenceLeakagePair] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
 class TranscriptHygieneResult:
     """Counts of transcript hygiene issues detected in metadata sentences."""
 
@@ -103,6 +129,7 @@ class MetadataAuditResult:
     avg_sentence_words: float | None
     warnings: list[str] = field(default_factory=list)
     speaker_leakage: SpeakerLeakageResult | None = None
+    sentence_leakage: SentenceLeakageResult | None = None
     transcript_hygiene: TranscriptHygieneResult | None = None
 
 
@@ -554,6 +581,192 @@ def check_speaker_leakage(
     )
 
 
+def _normalize_sentence_for_leakage(text: str) -> str:
+    """Lowercase, strip Unicode punctuation, and collapse whitespace."""
+    no_punct = "".join(
+        " " if unicodedata.category(ch).startswith("P") else ch
+        for ch in text.lower()
+    )
+    return " ".join(no_punct.split())
+
+
+def check_sentence_leakage(
+    primary: pd.DataFrame | str | Path,
+    secondary: pd.DataFrame | str | Path | None = None,
+    *,
+    split_column: str = "split",
+    sentence_column: str = "sentence",
+    primary_name: str = "primary",
+    secondary_name: str = "secondary",
+    max_samples: int = 5,
+) -> SentenceLeakageResult:
+    """Detect overlapping normalized sentences across splits or two metadata TSVs."""
+    primary_df = _coerce_speaker_table(primary)
+
+    if secondary is not None:
+        secondary_df = _coerce_speaker_table(secondary)
+        sent_a = _normalized_non_empty_series(primary_df, sentence_column)
+        sent_b = _normalized_non_empty_series(secondary_df, sentence_column)
+        if sent_a is None or sent_b is None:
+            return SentenceLeakageResult(
+                mode="two_tables",
+                splits_checked=[primary_name, secondary_name],
+                overlapping_sentence_count=0,
+                sample_leaked_sentences=[],
+                affected_clips_by_split={primary_name: 0, secondary_name: 0},
+                total_affected_clips=0,
+            )
+
+        norm_a = sent_a.map(_normalize_sentence_for_leakage)
+        norm_a = norm_a[norm_a != ""]
+        norm_b = sent_b.map(_normalize_sentence_for_leakage)
+        norm_b = norm_b[norm_b != ""]
+
+        overlap = sorted(set(norm_a) & set(norm_b))
+        overlap_set = set(overlap)
+        count_a = int(norm_a.isin(overlap_set).sum())
+        count_b = int(norm_b.isin(overlap_set).sum())
+        total_affected = count_a + count_b
+        samples = overlap[:max_samples]
+
+        pair_overlaps: list[SentenceLeakagePair] = []
+        warnings: list[str] = []
+        if overlap:
+            pair_overlaps.append(
+                SentenceLeakagePair(
+                    split_a=primary_name,
+                    split_b=secondary_name,
+                    overlapping_sentence_count=len(overlap),
+                    sample_leaked_sentences=samples,
+                    affected_clips={primary_name: count_a, secondary_name: count_b},
+                    total_affected_clips=total_affected,
+                )
+            )
+            warnings.append(
+                f"Sentence leakage: {len(overlap)} overlapping normalized sentence(s) "
+                f"between '{primary_name}' and '{secondary_name}' affecting "
+                f"{total_affected} clip(s) ({primary_name}: {count_a}, "
+                f"{secondary_name}: {count_b})."
+            )
+
+        return SentenceLeakageResult(
+            mode="two_tables",
+            splits_checked=[primary_name, secondary_name],
+            overlapping_sentence_count=len(overlap),
+            sample_leaked_sentences=samples,
+            affected_clips_by_split={primary_name: count_a, secondary_name: count_b},
+            total_affected_clips=total_affected,
+            pair_overlaps=pair_overlaps,
+            warnings=warnings,
+        )
+
+    split_series = _normalized_non_empty_series(primary_df, split_column)
+    sentence_series = _normalized_non_empty_series(primary_df, sentence_column)
+    if split_series is None or sentence_series is None:
+        return SentenceLeakageResult(
+            mode="split_column",
+            splits_checked=[],
+            overlapping_sentence_count=0,
+            sample_leaked_sentences=[],
+            affected_clips_by_split={},
+            total_affected_clips=0,
+        )
+
+    valid_idx = split_series.index.intersection(sentence_series.index)
+    if valid_idx.empty:
+        return SentenceLeakageResult(
+            mode="split_column",
+            splits_checked=[],
+            overlapping_sentence_count=0,
+            sample_leaked_sentences=[],
+            affected_clips_by_split={},
+            total_affected_clips=0,
+        )
+
+    norm_sentences = sentence_series.loc[valid_idx].map(_normalize_sentence_for_leakage)
+    non_empty_mask = norm_sentences != ""
+    if not non_empty_mask.any():
+        return SentenceLeakageResult(
+            mode="split_column",
+            splits_checked=[],
+            overlapping_sentence_count=0,
+            sample_leaked_sentences=[],
+            affected_clips_by_split={},
+            total_affected_clips=0,
+        )
+
+    scoped = pd.DataFrame(
+        {
+            "split": split_series.loc[valid_idx][non_empty_mask],
+            "sentence": norm_sentences[non_empty_mask],
+        }
+    )
+    splits = list(dict.fromkeys(scoped["split"].tolist()))
+    if len(splits) < 2:
+        return SentenceLeakageResult(
+            mode="split_column",
+            splits_checked=splits,
+            overlapping_sentence_count=0,
+            sample_leaked_sentences=[],
+            affected_clips_by_split={s: 0 for s in splits},
+            total_affected_clips=0,
+        )
+
+    sentences_by_split: dict[str, pd.Series] = {
+        split_name: scoped.loc[scoped["split"] == split_name, "sentence"]
+        for split_name in splits
+    }
+
+    pair_overlaps = []
+    warnings = []
+    all_overlapping: set[str] = set()
+
+    for split_a, split_b in combinations(splits, 2):
+        series_a = sentences_by_split[split_a]
+        series_b = sentences_by_split[split_b]
+        overlap = sorted(set(series_a) & set(series_b))
+        if not overlap:
+            continue
+        overlap_set = set(overlap)
+        all_overlapping.update(overlap_set)
+        count_a = int(series_a.isin(overlap_set).sum())
+        count_b = int(series_b.isin(overlap_set).sum())
+        pair_total = count_a + count_b
+        pair_overlaps.append(
+            SentenceLeakagePair(
+                split_a=split_a,
+                split_b=split_b,
+                overlapping_sentence_count=len(overlap),
+                sample_leaked_sentences=overlap[:max_samples],
+                affected_clips={split_a: count_a, split_b: count_b},
+                total_affected_clips=pair_total,
+            )
+        )
+        warnings.append(
+            f"Sentence leakage: {len(overlap)} overlapping normalized sentence(s) "
+            f"between '{split_a}' and '{split_b}' affecting {pair_total} clip(s) "
+            f"({split_a}: {count_a}, {split_b}: {count_b})."
+        )
+
+    affected_clips_by_split = {
+        split_name: int(series.isin(all_overlapping).sum()) if all_overlapping else 0
+        for split_name, series in sentences_by_split.items()
+    }
+    total_affected = sum(affected_clips_by_split.values())
+    sorted_overlapping = sorted(all_overlapping)
+
+    return SentenceLeakageResult(
+        mode="split_column",
+        splits_checked=splits,
+        overlapping_sentence_count=len(sorted_overlapping),
+        sample_leaked_sentences=sorted_overlapping[:max_samples],
+        affected_clips_by_split=affected_clips_by_split,
+        total_affected_clips=total_affected,
+        pair_overlaps=pair_overlaps,
+        warnings=warnings,
+    )
+
+
 _URL_OR_HTML_RE = re.compile(r"(?:https?://\S+|www\.\S+|<[^>]+>)", re.IGNORECASE)
 _DIGIT_RE = re.compile(r"[0-9]")
 
@@ -713,6 +926,11 @@ def audit_metadata(
         speaker_leakage = check_speaker_leakage(df)
         warnings.extend(speaker_leakage.warnings)
 
+    sentence_leakage: SentenceLeakageResult | None = None
+    if "split" in df.columns and sentence_series is not None:
+        sentence_leakage = check_sentence_leakage(df)
+        warnings.extend(sentence_leakage.warnings)
+
     return MetadataAuditResult(
         total_clips=total_clips,
         unique_speakers=unique_speakers,
@@ -723,6 +941,7 @@ def audit_metadata(
         avg_sentence_words=avg_sentence_words,
         warnings=warnings,
         speaker_leakage=speaker_leakage,
+        sentence_leakage=sentence_leakage,
         transcript_hygiene=transcript_hygiene,
     )
 
