@@ -421,8 +421,9 @@ def demo(
     from mdc_audit.sample_data import create_sample_dataset
 
     tsv_path, clips_dir = create_sample_dataset(out_dir)
-    meta_result = audit_metadata(load_metadata_tsv(tsv_path))
-    audio_result = audit_audio_directory(clips_dir)
+    df = load_metadata_tsv(tsv_path)
+    meta_result = audit_metadata(df)
+    audio_result = audit_audio_directory(clips_dir, metadata=df)
     report = generate_markdown_report(
         dataset_name="Synthetic MDC Demo Dataset",
         meta=meta_result,

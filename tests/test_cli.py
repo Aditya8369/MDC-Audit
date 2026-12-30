@@ -90,6 +90,15 @@ def test_compat_exact_audio_names(tmp_path, suffix):
     assert audio["accent_duration_hours"] == {"north": 0.000278, "south": 0.000278}
 
 
+def test_demo_reports_speaking_rate_for_all_clips(tmp_path):
+    result = runner.invoke(cli.app, ["demo", "--out-dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    clip_count = len(pd.read_csv(tmp_path / "validated.tsv", sep="\t"))
+    assert clip_count > 0
+    assert f"- **Speaking-Rate Measured Clips:** {clip_count}" in result.stdout.splitlines()
+
+
 def test_version_only_prints_package_version(monkeypatch):
     def unexpected_import(name):
         raise AssertionError(f"Unexpected dependency import: {name}")
