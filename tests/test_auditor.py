@@ -22,6 +22,7 @@ from mdc_audit.auditor import (
     audit_audio_directory,
     audit_audio_file,
     audit_metadata,
+    check_sentence_leakage,
     check_speaker_leakage,
     detect_metadata_schema,
     generate_csv_report,
@@ -2041,3 +2042,74 @@ def test_audit_metadata_transcript_hygiene_clean() -> None:
     assert meta.transcript_hygiene.urls_or_html == 0
     assert meta.transcript_hygiene.non_printable_chars == 0
     assert not any("Transcript hygiene:" in w for w in meta.warnings)
+
+
+def test_check_sentence_leakage_split_column_normalizes_and_detects() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["s1", "s2", "s3", "s4", "s5"],
+            "split": ["train", "train", "dev", "test", "test"],
+            "sentence": [
+                "Hello,   world!",
+                "Unique train sentence",
+                "  hello world? ",
+                "HELLO WORLD.",
+                "Unique test sentence",
+            ],
+        }
+    )
+    result = check_sentence_leakage(df)
+    assert result.mode == "split_column"
+    assert result.splits_checked == ["train", "dev", "test"]
+    assert result.overlapping_sentence_count == 1
+    assert result.sample_leaked_sentences == ["hello world"]
+    assert result.affected_clips_by_split == {"train": 1, "dev": 1, "test": 1}
+    assert result.total_affected_clips == 3
+    assert len(result.pair_overlaps) == 3
+    assert any("Sentence leakage:" in w for w in result.warnings)
+
+
+def test_check_sentence_leakage_two_tsvs(tmp_path: Path) -> None:
+    train_tsv = tmp_path / "train.tsv"
+    test_tsv = tmp_path / "test.tsv"
+    pd.DataFrame(
+        {"client_id": ["s1", "s2"], "sentence": ["Good morning!", "Only train"]}
+    ).to_csv(train_tsv, sep="\t", index=False)
+    pd.DataFrame(
+        {"client_id": ["s3", "s4"], "sentence": ["  good   morning ", "Only test"]}
+    ).to_csv(test_tsv, sep="\t", index=False)
+
+    result = check_sentence_leakage(
+        train_tsv, test_tsv, primary_name="train", secondary_name="test"
+    )
+    assert result.mode == "two_tables"
+    assert result.overlapping_sentence_count == 1
+    assert result.sample_leaked_sentences == ["good morning"]
+    assert result.affected_clips_by_split == {"train": 1, "test": 1}
+    assert result.total_affected_clips == 2
+    assert len(result.warnings) == 1
+    assert "affecting 2 clip(s)" in result.warnings[0]
+
+
+def test_audit_metadata_and_reports_flag_sentence_leakage() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["s1", "s2"],
+            "split": ["train", "test"],
+            "sentence": ["Shared sentence!", "shared sentence"],
+        }
+    )
+    meta = audit_metadata(df)
+    assert meta.sentence_leakage is not None
+    assert meta.sentence_leakage.overlapping_sentence_count == 1
+    assert any("Sentence leakage:" in w for w in meta.warnings)
+
+    md_report = generate_markdown_report("Sentence Leak Test", meta=meta)
+    assert "Sentence leakage:" in md_report
+
+    json_report = json.loads(generate_json_report("Sentence Leak Test", meta=meta))
+    assert any("Sentence leakage:" in w for w in json_report["metadata"]["warnings"])
+    assert json_report["metadata"]["sentence_leakage"]["overlapping_sentence_count"] == 1
+
+    html_report = generate_html_report("Sentence Leak Test", meta=meta)
+    assert "Sentence leakage:" in html_report
